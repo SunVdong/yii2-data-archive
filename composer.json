@@ -1,0 +1,43 @@
+{
+    "name": "sunvdong/yii2-data-archive",
+    "description": "Archive Yii2 MySQL records to verified storage and prune in resumable batches.",
+    "type": "yii2-extension",
+    "license": "MIT",
+    "require": {
+        "php": ">=7.2",
+        "ext-ctype": "*",
+        "ext-hash": "*",
+        "ext-json": "*",
+        "ext-pdo": "*",
+        "ext-zlib": "*",
+        "yiisoft/yii2": "^2.0.49.4"
+    },
+    "require-dev": {
+        "ext-pdo_sqlite": "*",
+        "aliyuncs/oss-sdk-php": "^2.4.1"
+    },
+    "suggest": {
+        "aliyuncs/oss-sdk-php": "Required by OssStorage (^2.4.1)",
+        "ext-pdo_mysql": "Required for MySQL and MysqlMutex"
+    },
+    "autoload": {
+        "psr-4": {
+            "sunvdong\\archive\\": "src/",
+            "sunvdong\\archive\\migrations\\": "migrations/"
+        }
+    },
+    "repositories": [
+        {
+            "type": "composer",
+            "url": "https://asset-packagist.org"
+        }
+    ],
+    "config": {
+        "allow-plugins": {
+            "yiisoft/yii2-composer": true
+        }
+    },
+    "scripts": {
+        "test": "@php tests/run.php"
+    }
+}
