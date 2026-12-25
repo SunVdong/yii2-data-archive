@@ -10,27 +10,23 @@
 - 只处理过期后不再修改或回填的表，字段须可无损编码为 UTF-8 JSON。先评估外键、级联删除、触发器、业务幂等和统计依赖，停用同表的其他清理任务。
 - 整日归档需扫描源数据并在验证阶段锁定该日数据。按最大单日文件预留临时空间，至少容纳压缩文件及下载副本，评估锁等待和业务低峰时间。
 
-## 本地接入
+## 安装 v0.1.0
 
-包尚未发布。将包和应用放在同一父目录，在应用的 `composer.json` 中合并以下配置。宿主需已有 Yii2 的前端资产依赖来源，例如 Asset Packagist。
+目前通过 GitHub 标签分发，尚未发布到 Packagist。在应用的 `composer.json` 中合并以下配置，保留已有的 Yii2 前端资产依赖来源，例如 Asset Packagist。
 
 ```json
 {
     "repositories": [
         {
-            "type": "path",
-            "url": "../yii2-data-archive",
-            "options": {
-                "symlink": true,
-                "versions": {"sunvdong/yii2-data-archive": "dev-main"}
-            }
+            "type": "vcs",
+            "url": "https://github.com/SunVdong/yii2-data-archive.git"
         }
     ],
-    "require": {"sunvdong/yii2-data-archive": "dev-main"}
+    "require": {"sunvdong/yii2-data-archive": "0.1.0"}
 }
 ```
 
-执行 `composer update sunvdong/yii2-data-archive`。启用 Yii2 Composer 插件以注册扩展别名。使用 OSS 时另需 `aliyuncs/oss-sdk-php:^2.4.1`。上线前切换到部署环境能读取的仓库及固定版本。
+从本地开发版切换时，先移除该包原有的 `path` 仓库配置。执行 `composer update sunvdong/yii2-data-archive`，将更新后的 `composer.lock` 随应用提交，部署时执行 `composer install`。启用 Yii2 Composer 插件以注册扩展别名。使用 OSS 时另需 `aliyuncs/oss-sdk-php:^2.4.1`。
 
 将以下配置合并到控制台应用，保留原有的 `db` 和其他组件。示例先使用本地存储，在 Web 目录之外预先创建私有、持久、支持硬链接的目录。仅归档进程可写，避免目录中出现符号链接。多台机器使用共享存储并共用数据库锁。
 
