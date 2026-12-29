@@ -67,7 +67,8 @@ class LocalStorage implements ArchiveStorageInterface
 
     private function path(string $key): string
     {
-        if (!preg_match('~^[a-z][a-z0-9_-]{0,63}/\d{4}/\d{2}/\d{2}/[a-f0-9]{64}\.jsonl\.gz$~D', $key)) {
+        // 新文件按月分目录，续跑时还需读取旧的 YYYY/MM/DD/ 目录。
+        if (!preg_match('~^[a-z][a-z0-9_-]{0,63}/(?:(\d{4}-\d{2})/\1-\d{2}-|\d{4}/\d{2}/\d{2}/)[a-f0-9]{64}\.jsonl\.gz$~D', $key)) {
             throw new \InvalidArgumentException('本地归档路径无效');
         }
         return $this->directory . DIRECTORY_SEPARATOR . $key;

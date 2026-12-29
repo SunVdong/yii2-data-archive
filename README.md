@@ -1,18 +1,22 @@
 # Yii2 Data Archive
 
-将只追加的 MySQL 日志按自然日保存为 JSONL.gz。任务读回文件，验证大小、SHA-256 和源表内容，再分批删除。每批删除与进度更新在同一事务内提交，任务中断后可续跑。默认命令只预览。
+**English** · [简体中文](README.zh-CN.md)
 
-## 适用范围
+Archive append-only MySQL logs one calendar day at a time. Each archive is a gzip-compressed JSON Lines file with one source row per line.
 
-- PHP 7.2+，Yii 2.0.49.4+（2.x），生产使用 MySQL InnoDB 和 PDO MySQL。SQLite 仅供单进程隔离测试。
-- 源表使用单列自增主键 `id`，时间列为秒级 Unix 时间戳（INT/BIGINT）或 DATE。需要时间列单列索引或以 `(时间列, id)` 开头的联合索引。
-- 归档按表结构显式读取所有列，包括 MySQL 隐形列。列名须以字母或下划线开头，仅含字母、数字和下划线。归档账号需要所有列的读取权限，归档或续跑期间不要调整表结构。
-- 只处理过期后不再修改或回填的表，字段须可无损编码为 UTF-8 JSON。先评估外键、级联删除、触发器、业务幂等和统计依赖，停用同表的其他清理任务。
-- 整日归档需扫描源数据并在验证阶段锁定该日数据。按最大单日文件预留临时空间，至少容纳压缩文件及下载副本，评估锁等待和业务低峰时间。
+Before deleting any rows, the task reads the archive back and verifies its size, SHA-256 checksum, and contents against the source table. Each batch of deletions and its progress update commit in the same transaction, so an interrupted run can resume safely. **Commands preview by default.**
 
-## 安装 v0.1.0
+## Requirements
 
-目前通过 GitHub 标签分发，尚未发布到 Packagist。在应用的 `composer.json` 中合并以下配置，保留已有的 Yii2 前端资产依赖来源，例如 Asset Packagist。
+- Use PHP 7.2 or later, Yii 2.0.49.4 or later in the 2.x series, and MySQL InnoDB with PDO MySQL. Reserve SQLite for isolated, single-process tests.
+- The source table needs a single auto-increment primary key named `id`. Use a `DATE` column or an `INT` or `BIGINT` column containing Unix timestamps in seconds. Index the time column alone or use a composite index that starts with the time column followed by `id`.
+- The task reads every column explicitly, including invisible MySQL columns. Column names must start with a letter or underscore and contain only letters, digits, and underscores. Grant read access to all columns and keep the schema stable throughout the run and any retries.
+- Archive only days that no longer receive updates or backfills. All values must round-trip through UTF-8 JSON. Review foreign keys, cascading deletes, triggers, deduplication, and reporting dependencies. Disable competing cleanup jobs for the same table.
+- Verification locks the day's rows. Schedule large runs during quiet periods and allow temporary disk space for both the largest daily archive and its downloaded copy.
+
+## Installation
+
+Add the GitHub repository to your application's `composer.json`. Keep any existing repositories for Yii2 frontend assets, such as Asset Packagist.
 
 ```json
 {
@@ -21,14 +25,24 @@
             "type": "vcs",
             "url": "https://github.com/SunVdong/yii2-data-archive.git"
         }
-    ],
-    "require": {"sunvdong/yii2-data-archive": "0.1.0"}
+    ]
 }
 ```
 
-从本地开发版切换时，先移除该包原有的 `path` 仓库配置。执行 `composer update sunvdong/yii2-data-archive`，将更新后的 `composer.lock` 随应用提交，部署时执行 `composer install`。启用 Yii2 Composer 插件以注册扩展别名。使用 OSS 时另需 `aliyuncs/oss-sdk-php:^2.4.1`。
+Install the latest stable release with Composer. Enable the `yiisoft/yii2-composer` plugin so Yii can register the extension aliases.
 
-将以下配置合并到控制台应用，保留原有的 `db` 和其他组件。示例先使用本地存储，在 Web 目录之外预先创建私有、持久、支持硬链接的目录。仅归档进程可写，避免目录中出现符号链接。多台机器使用共享存储并共用数据库锁。
+```sh
+composer require sunvdong/yii2-data-archive
+
+# Only required for Alibaba Cloud OSS
+composer require "aliyuncs/oss-sdk-php:^2.4.1"
+```
+
+Commit `composer.json` and `composer.lock` with your application. Run `composer install` during deployment.
+
+## Configure the console application
+
+Merge the following example into your console configuration, keeping your existing `db` and other components. The example uses local storage. Create a private, persistent directory outside the web root on a filesystem that supports hard links. Allow only the archive process to write there and keep the directory free of symbolic links. If several hosts run the task, use shared storage and the same database for locking.
 
 ```php
 return [
@@ -61,11 +75,11 @@ return [
 ];
 ```
 
-在目标环境执行 `php yii migrate` 前先核对待执行列表。组件仅创建 `{{%data_archive}}`。若宿主已用本地迁移继承了组件迁移，省略 `migrationNamespaces` 注册，避免重复建表。
+Review the pending migrations before running `php yii migrate` in the target environment. This package creates one table, `{{%data_archive}}`. If the application already has a migration that extends the package migration, omit the `migrationNamespaces` entry to avoid creating the table twice.
 
-## 私有 OSS
+## Private Alibaba Cloud OSS storage
 
-替换上面的 `archiveStorage`。客户端由应用注入，也可在 `client` 中传入接受 Bucket 名称并返回 OssClient 的闭包，以便执行时校验业务环境。不要使用公开 CDN 桶。缺少桶名或前缀时执行失败，预览仍可查询数据库。
+Replace the `archiveStorage` component above with the following configuration. Supply an `OssClient` instance or a closure that accepts the bucket name and returns the client. The closure can check the target environment before connecting.
 
 ```php
 'archiveStorage' => [
@@ -76,73 +90,100 @@ return [
 ],
 ```
 
-为不同环境设置独立前缀。对象路径为 `<前缀>/<任务>/YYYY/MM/DD/<SHA-256>.jsonl.gz`。需要查询对象是否存在、私有上传、读 ACL 和下载权限。执行前核验桶策略与实际访问权限。文件过期由 OSS 生命周期规则管理，例如按前缀保留 180 天。留足失败恢复时间，避免未清理完的归档先过期。
+Use a private bucket separate from any public CDN bucket. Give each environment its own prefix. Execution requires both a bucket and a prefix. A database preview can run without them.
 
-## 命令
+Each monthly directory contains one file per archived day. The filename includes the date of the source data and the SHA-256 checksum of the compressed file.
+
+```text
+<prefix>/<task>/YYYY-MM/YYYY-MM-DD-<sha256>.jsonl.gz
+```
+
+The client needs permission to check whether an object exists, upload it with a private ACL, read the ACL, and download the object. Verify the bucket policy and effective permissions before running the task. **Choose a storage class that supports immediate reads.** The task downloads each object as soon as it uploads it.
+
+Use OSS lifecycle rules to expire files, for example after 180 days under a given prefix. Allow enough time for retries and recovery before an object expires.
+
+## Run a task
+
+A preview reports the candidate date and row count. It does not upload files, delete rows, or test storage permissions.
 
 ```sh
-# 预览所有已启用任务各自的首个候选日期
+# Preview the first eligible day for each enabled task
 php yii data-archive/run
 
-# 预览指定日期
+# Preview one day
 php yii data-archive/run access-log --date=2026-01-01
 
-# 会实际归档并删除源记录，仅在预览和恢复验证通过后执行
+# Archives and deletes source rows. Review the preview and test recovery first.
 php yii data-archive/run access-log --date=2026-01-01 --execute=1
 ```
 
-定时调度由宿主负责。省略任务和日期并传 `--execute=1` 会执行全部启用项。非零退出码代表至少一项失败。每次每个任务最多尝试 50 天，自动调度会交替处理积压与新日期。
+Schedule the command in the host application. Running with `--execute=1` and no task or date processes all enabled tasks. A nonzero exit code means at least one task failed. Each task attempts up to 50 dates per run. Automatic date selection alternates between unfinished work and newly eligible days.
 
-| 配置 | 用法 |
+| Task option | Behavior |
 | --- | --- |
-| 任务标识 | 小写字母开头，允许小写字母、数字、短横线和下划线，最多 64 位。一个表只启用一个任务，启用后保持绑定稳定 |
-| `table`、`timeColumn` | 必填，支持 Yii 表前缀 |
-| `timeType` | 默认 `timestamp` 表示秒级整数，DATE 列指定 `date` |
-| `keepDays` | 默认 30，保留今天和此前 30 个完整自然日，按控制台时区划分 |
-| `batchSize` | 批量读取与单次删除的行数，默认及上限 3000 |
-| `maxDelete` | 每次每任务的删除总量，默认及上限 100 万行。首次上传仍覆盖整日 |
-| `enabled` | 默认关闭，设为布尔值 `true` 后可执行 |
-| `handler` | 处理器类名。普通日志可省略 |
+| Task identifier | Start with a lowercase letter. Use up to 64 lowercase letters, digits, hyphens, or underscores. Enable only one task per table and keep the mapping stable. |
+| `table`, `timeColumn` | Both are required. The table name supports Yii table prefixes. |
+| `timeType` | Defaults to `timestamp` for integer Unix seconds. Use `date` for a `DATE` column. |
+| `keepDays` | Defaults to 30. Retain today and the preceding 30 full calendar days in the console application's time zone. |
+| `batchSize` | Rows per read or delete batch. Defaults to 3,000, which is also the maximum. |
+| `maxDelete` | Deletion limit per task per run. Defaults to 1,000,000 rows, which is also the maximum. The first upload still covers the entire day. |
+| `enabled` | Defaults to off. Set the boolean value `true` to enable the task. |
+| `handler` | Optional handler class. Omit it for ordinary log tables. |
 
-## 业务扩展和恢复
+## Custom handlers
 
-可继承 [DefaultArchiveHandler](src/handlers/DefaultArchiveHandler.php) 或实现 [ArchiveHandlerInterface](src/contracts/ArchiveHandlerInterface.php)。
+Extend [DefaultArchiveHandler](src/handlers/DefaultArchiveHandler.php) or implement [ArchiveHandlerInterface](src/contracts/ArchiveHandlerInterface.php).
 
-- `condition()` 返回稳定的 Yii 查询条件。清理、校验和归档共用该条件。
-- `beforeArchive($date)` 在快照事务中执行，可生成日汇总。上传失败时会再次调用，写入必须幂等。
-- `beforeDelete($rows)` 在每批删除事务中执行，使用同一数据库连接保存在线业务仍需的数据。失败抛出异常，由组件统一回滚。两个钩子均不要自行提交事务或调用外部写服务。
-- 必须绑定处理器的表可在 `dataArchive.requiredHandlers` 配置 `表名 => 处理器类名`，处理器声明 `CODE` 常量等于任务标识。依赖完整明细的其他命令可使用 `DataArchive::lockName($code, $date)` 与 `dataArchiveMutex` 协调，并检查归档状态。
-- 新存储驱动实现 [ArchiveStorageInterface](src/contracts/ArchiveStorageInterface.php)。驱动负责禁止覆盖、访问限制及读写，任务统一检查下载副本。
+- `condition()` returns a stable Yii query condition shared by archiving, verification, and deletion.
+- `beforeArchive($date)` runs inside the snapshot transaction. Use it for daily aggregates. Make writes idempotent because an upload failure can cause the hook to run again.
+- `beforeDelete($rows)` runs inside each deletion transaction. Use the same database connection to preserve data that the live application still needs. Throw an exception to roll back the batch.
 
-按 `archive_code + archive_date` 查询管理记录。`failed` 可重新生成，`verified` 及 `partial` 必须复用原文件，`complete` 表示已清理完毕。出现校验错误时暂停该任务，核对原始文件、存储配置和剩余源记录，修复后重跑原命令。已有删除进度时不要清空管理表、回滚迁移或用残缺数据重建归档。组件不提供自动回灌命令。
+Let the task manage both transactions. Keep external writes out of both hooks.
 
-## 单独使用文件和存储类
+To require a particular handler for a table, map the table name to the handler class in `dataArchive.requiredHandlers`. Define the handler's `CODE` constant to match the task identifier. Other commands that need the full day's rows can coordinate through `dataArchiveMutex` using `DataArchive::lockName($code, $date)` and check the archive status.
 
-[ArchiveFile](src/file/ArchiveFile.php)、[LocalStorage](src/storage/LocalStorage.php) 和 [OssStorage](src/storage/OssStorage.php) 可直接通过 Composer 自动加载，无需启动 Yii。完整归档任务仍依赖 Yii2 的查询、事务和互斥锁。直接创建本地驱动时传入实际目录，Yii 配置中的路径别名由 DataArchiveService 解析。
+For a custom storage driver, implement [ArchiveStorageInterface](src/contracts/ArchiveStorageInterface.php). The driver manages access, prevents overwrites, and handles reads and writes. The task verifies the downloaded copy.
+
+## Resume and recover
+
+Look up the progress record by `archive_code` and `archive_date`.
+
+| Status | Next step |
+| --- | --- |
+| `failed` | Retry the task. It can generate a new archive. |
+| `verified` | Resume deletion using the verified file. |
+| `partial` | Resume from the last committed batch using the same file. |
+| `complete` | Cleanup is finished for that day. |
+
+If verification fails, pause the task. Check the original archive, storage configuration, and remaining source rows. Correct the problem and rerun the same command. Once deletion has started, preserve the progress records, migration, and original archive. Rebuilding from the remaining rows would lose data. The package does not automatically restore rows to the source table.
+
+## Use the file and storage classes independently
+
+Composer can autoload [ArchiveFile](src/file/ArchiveFile.php), [LocalStorage](src/storage/LocalStorage.php), and [OssStorage](src/storage/OssStorage.php) without bootstrapping Yii. The full task uses Yii for queries, transactions, and locking. When constructing a local driver directly, pass a filesystem path. `DataArchiveService` resolves Yii aliases in application configuration.
 
 ```php
 use sunvdong\archive\file\ArchiveFile;
 
 $file = new ArchiveFile();
 try {
-    $count = $file->write($rows); // 数组或逐行生成记录的迭代器
-    $metadata = $file->metadata(); // 压缩文件的 sha256 和 file_size
-    // 在清理临时文件前通过 $file->path() 将文件上传或复制到持久存储。
+    $count = $file->write($rows); // An array or an iterable that yields rows
+    $metadata = $file->metadata(); // sha256 and file_size of the compressed file
+    // Upload or copy $file->path() to persistent storage before cleanup.
 } finally {
     $file->remove();
 }
 ```
 
-直接调用驱动时先执行 `checkConfig()`。下载到另一份 ArchiveFile 后，用上传时保存的大小和摘要调用 `verify($size, $sha256)`，再通过 `batches($batchSize, $skip, $limit)` 读取每批 JSON 字符串。省略后两个参数会从头读到末尾。每次调用都会重新打开文件，跳过的行数以已提交进度为准。
+Call `checkConfig()` before using a driver directly. Download into a separate `ArchiveFile`, then call `verify($size, $sha256)` with the metadata saved at upload time. Use `batches($batchSize, $skip, $limit)` to read batches of JSON strings. Omit the last two arguments to read the entire file. Each call reopens the file, so set `$skip` to the number of rows already committed.
 
-## 开发验证
+## Development and testing
 
-`php tests/files.php` 可单独验证文件处理和存储驱动，不加载 Yii。完整测试 `composer test` 已包含这组检查。
+Run `composer install` and `composer test` in the package directory. The suite uses in-memory SQLite, a private temporary directory, and an in-memory OSS client. It covers previews, date boundaries, resumable deletion, changes to archives and source rows, handler rollback, and permission errors. Verify MySQL row locks and real storage permissions in separate isolated environments.
 
-在包目录执行 `composer install`、`composer test`。测试使用 PDO SQLite 内存库、临时私有目录和内存 OSS 替身，覆盖预览、日期边界、分批续跑、文件和源数据变化、处理器回滚及权限错误。MySQL 行锁和真实存储权限需在各自的隔离环境验证。
+Run `php tests/files.php` to test file handling and storage drivers without loading Yii. These checks are also part of `composer test`.
 
-[GitHub Actions](.github/workflows/ci.yml) 在 PHP 7.4、8.3 和 8.5 上执行依赖审计、语法检查和测试，并使用临时 MySQL 8.0 容器检查归档文件是否保留隐形列。
+[GitHub Actions](.github/workflows/ci.yml) runs dependency audits, syntax checks, and tests on PHP 7.4, 8.3, and 8.5. A temporary MySQL 8.0 container verifies that archives include invisible columns.
 
-## 许可证
+## License
 
 [MIT License](LICENSE) · Copyright (c) 2026 SunVdong

@@ -268,7 +268,7 @@ class ArchiveTask extends Component
                 throw $exception;
             }
             $metadata = $file->metadata();
-            $key = $this->code . '/' . str_replace('-', '/', $date) . '/' . $metadata['sha256'] . '.jsonl.gz';
+            $key = $this->code . '/' . substr($date, 0, 7) . '/' . $date . '-' . $metadata['sha256'] . '.jsonl.gz';
             $archive = $this->key($date) + $metadata + [
                 'bucket' => $this->storage->getBucket(),
                 'object_key' => $this->storage->upload($file->path(), $key),

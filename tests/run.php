@@ -105,6 +105,8 @@ try {
     $mutex->release($lock);
     command($execute, true, 'archive=partial count=1');
     $record = DataArchive::findOne(['archive_code' => 'access']);
+    check($record->object_key === 'access/' . substr($date, 0, 7) . '/' . $date . '-' . $record->sha256 . '.jsonl.gz',
+        'monthly directory with daily filename and checksum');
     $file = $root . '/' . $record->object_key;
     $bytes = file_get_contents($file);
     $lines = explode("\n", trim(gzdecode($bytes)));
@@ -141,10 +143,18 @@ try {
     check(!(new Query())->from('audit')->exists() && (int)(new Query())->from('test_events')->count() === 2,
         'handler failure rolls back the batch');
     LogHandler::$fail = false;
+    // 模拟升级前已完成校验、尚未清理的按日目录，续跑必须读取原对象。
+    $verified = DataArchive::findOne(['archive_code' => 'filtered']);
+    $legacyKey = 'dev/logs/filtered/' . str_replace('-', '/', $date) . '/' . $verified->sha256 . '.jsonl.gz';
+    $oss->objects[$legacyKey] = $oss->objects[$verified->object_key];
+    unset($oss->objects[$verified->object_key]);
+    $verified->updateAttributes(['object_key' => $legacyKey]);
     $service->storage->prefix = 'other';
     command($execute, false, 'verify_object');
     $service->storage->prefix = 'dev/logs';
     command($execute, true, 'archive=complete count=1');
+    check($verified->refresh() && $verified->object_key === $legacyKey && array_keys($oss->objects) === [$legacyKey],
+        'verified archive resumes with original daily key');
     check((int)(new Query())->from('audit')->scalar() === 2 && (int)(new Query())->from('test_events')->scalar() === 1
         && (int)DataArchive::find()->count() === 2 && $db->enableLogging && $db->enableProfiling,
         'filtered row retained, task progress isolated, logging restored');
