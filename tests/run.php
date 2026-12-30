@@ -130,11 +130,26 @@ try {
     $db->createCommand()->batchInsert('test_events', ['id', 'd', 'note'], [[1, $date, 'keep'], [2, $date, 'delete']])->execute();
     $oss = new MemoryOss();
     $service->storage = new OssStorage(['bucket' => 'test-private', 'prefix' => 'dev/logs', 'client' => $oss]);
+    $events = ['table' => '{{%events}}', 'enabled' => true, 'timeColumn' => 'd', 'timeType' => 'date'];
+    $service->tasks['filtered'] = $events + ['handler' => LogHandler::class];
+    check($service->task('filtered')->handler instanceof LogHandler, 'optional custom handler');
     $service->requiredHandlers = ['test_events' => LogHandler::class];
-    $service->tasks['filtered'] = ['table' => '{{%events}}', 'enabled' => true, 'timeColumn' => 'd', 'timeType' => 'date'];
+    check($service->task('filtered')->handler instanceof LogHandler, 'explicit matching handler');
+    foreach ([DefaultArchiveHandler::class, null] as $wrong) {
+        $service->tasks['filtered']['handler'] = $wrong;
+        command(['filtered'], false, 'task_failed');
+    }
+    unset($service->tasks['filtered']);
+    $service->tasks['renamed'] = $events;
+    command(['renamed'], false, 'task_failed');
+    unset($service->tasks['renamed']);
+    $service->tasks['filtered'] = $service->tasks['access'];
+    unset($service->tasks['access']);
+    command(['filtered'], false, 'task_failed');
+    $service->tasks['filtered'] = $events;
+    check($service->task('filtered')->handler instanceof LogHandler, 'required handler inferred from table and code');
+    command(['filtered', 'date' => $date], true, 'archive=preview count=1');
     $execute[0] = 'filtered';
-    command($execute, false, 'task_failed');
-    $service->tasks['filtered']['handler'] = LogHandler::class;
     $oss->acl = 'public-read';
     command($execute, false, 'snapshot_or_upload');
     check(!DataArchive::find()->where(['archive_code' => 'filtered'])->exists(), 'unsafe ACL blocks verification');

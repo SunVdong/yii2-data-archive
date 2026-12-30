@@ -27,7 +27,7 @@ class DataArchiveService extends Component
 
     /**
      * @var array<string, class-string<ArchiveHandlerInterface>> 受保护的源表名到必选处理器类名的映射。
-     * 处理器的 CODE 常量必须与任务标识一致，防止改名或漏配 handler 后绕过业务处理。
+     * 处理器的 CODE 必须与任务标识一致。任务省略 handler 时自动使用绑定的类，显式配置必须一致。
      */
     public $requiredHandlers = [];
 
@@ -95,14 +95,18 @@ class DataArchiveService extends Component
                 throw new \InvalidArgumentException('归档天数或批次配置无效');
             }
         }
-        $handler = array_key_exists('handler', $config) ? $config['handler'] : DefaultArchiveHandler::class;
         foreach ($this->requiredHandlers as $source => $required) {
             $matchesTable = strcasecmp($schema->getRawTableName($source), $table) === 0;
-            if (($matchesTable || $code === $required::CODE)
-                && (!$matchesTable || $code !== $required::CODE || $handler !== $required)) {
+            if (!$matchesTable && $code !== $required::CODE) {
+                continue;
+            }
+            if (!$matchesTable || $code !== $required::CODE
+                || (array_key_exists('handler', $config) && $config['handler'] !== $required)) {
                 throw new \InvalidArgumentException('受保护的归档表与任务或处理器不匹配');
             }
+            $config['handler'] = $required;
         }
+        $handler = array_key_exists('handler', $config) ? $config['handler'] : DefaultArchiveHandler::class;
         if (!is_string($handler) || !is_subclass_of($handler, ArchiveHandlerInterface::class)) {
             throw new \InvalidArgumentException('归档处理器无效');
         }

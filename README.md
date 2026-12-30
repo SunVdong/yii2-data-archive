@@ -128,7 +128,7 @@ Schedule the command in the host application. Running with `--execute=1` and no 
 | `batchSize` | Rows per read or delete batch. Defaults to 3,000, which is also the maximum. |
 | `maxDelete` | Deletion limit per task per run. Defaults to 1,000,000 rows, which is also the maximum. The first upload still covers the entire day. |
 | `enabled` | Defaults to off. Set the boolean value `true` to enable the task. |
-| `handler` | Optional handler class. Omit it for ordinary log tables. |
+| `handler` | Optional handler class. If omitted, the task uses the table's required handler or, for unprotected tables, `DefaultArchiveHandler`. |
 
 ## Custom handlers
 
@@ -140,7 +140,9 @@ Extend [DefaultArchiveHandler](src/handlers/DefaultArchiveHandler.php) or implem
 
 Let the task manage both transactions. Keep external writes out of both hooks.
 
-To require a particular handler for a table, map the table name to the handler class in `dataArchive.requiredHandlers`. Define the handler's `CODE` constant to match the task identifier. Other commands that need the full day's rows can coordinate through `dataArchiveMutex` using `DataArchive::lockName($code, $date)` and check the archive status.
+For tables that require business logic, map the table name to the handler class in `dataArchive.requiredHandlers` and omit `handler` from the task. The handler's `CODE` constant must match the task identifier. The service rejects a mismatched table or identifier, and any explicit `handler` other than the bound class.
+
+Other commands that need the full day's rows can coordinate through `dataArchiveMutex` using `DataArchive::lockName($code, $date)` and check the archive status.
 
 For a custom storage driver, implement [ArchiveStorageInterface](src/contracts/ArchiveStorageInterface.php). The driver manages access, prevents overwrites, and handles reads and writes. The task verifies the downloaded copy.
 

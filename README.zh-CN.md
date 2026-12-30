@@ -122,7 +122,7 @@ php yii data-archive/run access-log --date=2026-01-01 --execute=1
 | `batchSize` | 批量读取与单次删除的行数，默认及上限 3000 |
 | `maxDelete` | 每次每任务的删除总量，默认及上限 100 万行。首次上传仍覆盖整日 |
 | `enabled` | 默认关闭，设为布尔值 `true` 后可执行 |
-| `handler` | 处理器类名。普通日志可省略 |
+| `handler` | 可选。省略时优先使用该表绑定的处理器，未绑定的表使用 `DefaultArchiveHandler` |
 
 ## 业务扩展和恢复
 
@@ -131,7 +131,8 @@ php yii data-archive/run access-log --date=2026-01-01 --execute=1
 - `condition()` 返回稳定的 Yii 查询条件。清理、校验和归档共用该条件。
 - `beforeArchive($date)` 在快照事务中执行，可生成日汇总。上传失败时会再次调用，写入必须幂等。
 - `beforeDelete($rows)` 在每批删除事务中执行，使用同一数据库连接保存在线业务仍需的数据。失败抛出异常，由组件统一回滚。两个钩子均不要自行提交事务或调用外部写服务。
-- 必须绑定处理器的表可在 `dataArchive.requiredHandlers` 配置 `表名 => 处理器类名`，处理器声明 `CODE` 常量等于任务标识。依赖完整明细的其他命令可使用 `DataArchive::lockName($code, $date)` 与 `dataArchiveMutex` 协调，并检查归档状态。
+- 需要强制执行业务逻辑的表，在 `dataArchive.requiredHandlers` 配置 `表名 => 处理器类名`，任务中省略 `handler`。处理器的 `CODE` 常量必须等于任务标识。表名或标识不匹配、显式指定其他处理器时，组件拒绝执行。
+- 依赖完整明细的其他命令可使用 `DataArchive::lockName($code, $date)` 与 `dataArchiveMutex` 协调，并检查归档状态。
 - 新存储驱动实现 [ArchiveStorageInterface](src/contracts/ArchiveStorageInterface.php)。驱动负责禁止覆盖、访问限制及读写，任务统一检查下载副本。
 
 按 `archive_code + archive_date` 查询管理记录。`failed` 可重新生成，`verified` 及 `partial` 必须复用原文件，`complete` 表示已清理完毕。出现校验错误时暂停该任务，核对原始文件、存储配置和剩余源记录，修复后重跑原命令。已有删除进度时不要清空管理表、回滚迁移或用残缺数据重建归档。组件不提供自动回灌命令。
