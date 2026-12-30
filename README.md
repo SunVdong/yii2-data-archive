@@ -16,23 +16,10 @@ Before deleting any rows, the task reads the archive back and verifies its size,
 
 ## Installation
 
-Add the GitHub repository to your application's `composer.json`. Keep any existing repositories for Yii2 frontend assets, such as Asset Packagist.
-
-```json
-{
-    "repositories": [
-        {
-            "type": "vcs",
-            "url": "https://github.com/SunVdong/yii2-data-archive.git"
-        }
-    ]
-}
-```
-
-Install the latest stable release with Composer. Enable the `yiisoft/yii2-composer` plugin so Yii can register the extension aliases.
+Install the package from Packagist with Composer. Keep the repository your application uses for Yii2 frontend assets, such as Asset Packagist, in the application's `composer.json`. Enable the `yiisoft/yii2-composer` plugin so Yii can register the extension aliases.
 
 ```sh
-composer require sunvdong/yii2-data-archive
+composer require "sunvdong/yii2-data-archive:^0.1.2"
 
 # Only required for Alibaba Cloud OSS
 composer require "aliyuncs/oss-sdk-php:^2.4.1"

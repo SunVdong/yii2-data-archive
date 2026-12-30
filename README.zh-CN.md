@@ -14,23 +14,10 @@
 
 ## 安装
 
-在应用的 `composer.json` 中添加 GitHub 仓库，保留已有的 Yii2 前端资产依赖来源，例如 Asset Packagist。
-
-```json
-{
-    "repositories": [
-        {
-            "type": "vcs",
-            "url": "https://github.com/SunVdong/yii2-data-archive.git"
-        }
-    ]
-}
-```
-
-使用 Composer 安装已发布的稳定版。请启用 `yiisoft/yii2-composer` 插件以注册扩展别名。
+使用 Composer 从 Packagist 安装。请在应用的 `composer.json` 中保留 Yii2 前端资源的依赖来源，例如 Asset Packagist，并启用 `yiisoft/yii2-composer` 插件以注册扩展别名。
 
 ```sh
-composer require sunvdong/yii2-data-archive
+composer require "sunvdong/yii2-data-archive:^0.1.2"
 
 # 仅使用阿里云 OSS 时需要
 composer require "aliyuncs/oss-sdk-php:^2.4.1"
