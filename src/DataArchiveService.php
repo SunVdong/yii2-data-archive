@@ -74,7 +74,8 @@ class DataArchiveService extends Component
         $config = $this->tasks[$code] ?? [];
         if (!preg_match('/^[a-z][a-z0-9_-]{0,63}$/D', $code) || ($config['enabled'] ?? false) !== true
             || !is_string($config['table'] ?? null) || !is_string($config['timeColumn'] ?? null)
-            || array_diff(array_keys($config), ['table', 'timeColumn', 'timeType', 'keepDays', 'batchSize', 'maxDelete', 'handler', 'enabled'])) {
+            || array_diff(array_keys($config), ['table', 'timeColumn', 'timeType', 'keepDays', 'batchSize', 'maxDelete',
+                'handler', 'enabled', 'verifyMode'])) {
             throw new \InvalidArgumentException('归档任务未启用或配置无效');
         }
         $schema = Yii::$app->db->schema;
@@ -97,10 +98,19 @@ class DataArchiveService extends Component
         }
         foreach ($this->requiredHandlers as $source => $required) {
             $matchesTable = strcasecmp($schema->getRawTableName($source), $table) === 0;
-            if (!$matchesTable && $code !== $required::CODE) {
+            // 未加载或缺少 CODE 的处理器只阻止绑定表。可识别的 CODE 仍禁止被其他表占用。
+            try {
+                $boundCode = is_string($required) && defined($required . '::CODE') ? $required::CODE : null;
+            } catch (\Throwable $exception) {
+                if ($matchesTable) {
+                    throw $exception;
+                }
                 continue;
             }
-            if (!$matchesTable || $code !== $required::CODE
+            if (!$matchesTable && $code !== $boundCode) {
+                continue;
+            }
+            if (!$matchesTable || $code !== $boundCode
                 || (array_key_exists('handler', $config) && $config['handler'] !== $required)) {
                 throw new \InvalidArgumentException('受保护的归档表与任务或处理器不匹配');
             }
@@ -120,6 +130,7 @@ class DataArchiveService extends Component
             'timeColumn' => $config['timeColumn'],
             'timeType' => $config['timeType'] ?? 'timestamp',
             'keepDays' => $config['keepDays'] ?? 30,
+            'verifyMode' => array_key_exists('verifyMode', $config) ? $config['verifyMode'] : ArchiveTask::VERIFY_DOWNLOAD,
             'handler' => Yii::createObject($handler),
             'storage' => $storage,
         ]);

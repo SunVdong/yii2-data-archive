@@ -2,6 +2,7 @@
 
 use sunvdong\archive\DataArchiveService;
 use sunvdong\archive\migrations\m261224_000001_create_data_archive;
+use sunvdong\archive\migrations\m261230_000001_add_archive_chunk_hashes;
 use sunvdong\archive\models\DataArchive;
 use sunvdong\archive\storage\LocalStorage;
 use yii\console\Application;
@@ -9,13 +10,13 @@ use yii\db\Connection;
 use yii\helpers\FileHelper;
 use yii\mutex\MysqlMutex;
 
-require dirname(__DIR__) . '/vendor/autoload.php';
-require dirname(__DIR__) . '/vendor/yiisoft/yii2/Yii.php';
-
 // 仅在工作流的临时 MySQL 8 容器中运行。每次创建新表，不复用或清空已有表。
 if (getenv('GITHUB_ACTIONS') !== 'true' || !getenv('ARCHIVE_CI_PASSWORD')) {
     throw new RuntimeException('Only run this test in the CI service container environment.');
 }
+
+require __DIR__ . '/files.php';
+require dirname(__DIR__) . '/vendor/yiisoft/yii2/Yii.php';
 
 $root = sys_get_temp_dir() . '/archive-mysql-' . bin2hex(random_bytes(12));
 if (!mkdir($root, 0700)) {
@@ -39,6 +40,7 @@ try {
     ]);
     $db = Yii::$app->db;
     (new m261224_000001_create_data_archive(['db' => $db]))->safeUp();
+    (new m261230_000001_add_archive_chunk_hashes(['db' => $db]))->safeUp();
     $db->createCommand('CREATE TABLE events (
         id BIGINT AUTO_INCREMENT PRIMARY KEY, d DATE NOT NULL, extra VARCHAR(30) INVISIBLE, INDEX (d)
     ) ENGINE=InnoDB')->execute();
@@ -58,6 +60,13 @@ try {
         throw new RuntimeException('Missing invisible column in the saved file.');
     }
     echo "PASS MySQL invisible column preserved\n";
+    require __DIR__ . '/mysql-safety.php';
+    require __DIR__ . '/chunks.php';
+    (new m261230_000001_add_archive_chunk_hashes(['db' => $db]))->safeDown();
+    if (isset($db->getTableSchema('data_archive', true)->columns['chunk_hashes'])) {
+        throw new RuntimeException('Chunk migration rollback failed.');
+    }
+    echo "PASS MySQL chunk migration rollback\n";
 } finally {
     FileHelper::removeDirectory($root);
 }

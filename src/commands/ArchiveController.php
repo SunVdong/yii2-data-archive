@@ -18,8 +18,8 @@ class ArchiveController extends Controller
     /** @var string 指定已过保留期的自然日（Y-m-d）。留空时自动选取日期，预览仅显示每个任务的首个候选日。 */
     public $date = '';
 
-    /** @var string|int 0 只查询候选记录数，1 执行归档校验和分批删除。 */
-    public $execute = '0';
+    /** @var string|int|null 保持 null 让 Yii 保留裸 --execute 的布尔类型，避免被转换为字符串 1。 */
+    public $execute;
 
     /** @var string 成功和预览结果的 Yii 日志分类。 */
     public $infoCategory = 'data-archive';
@@ -34,7 +34,7 @@ class ArchiveController extends Controller
 
     public function actionRun($code = '')
     {
-        if (!in_array($this->execute, ['0', '1', 0, 1], true)
+        if (!in_array($this->execute, [null, '0', '1', 0, 1], true)
             || ($code !== '' && !preg_match('/^[a-z][a-z0-9_-]{0,63}$/D', $code))
             || ($this->date !== '' && !preg_match('/^\d{4}-\d{2}-\d{2}$/D', $this->date))) {
             echo "invalid archive arguments\n";

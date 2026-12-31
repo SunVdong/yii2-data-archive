@@ -71,12 +71,51 @@ final class ArchiveFile
         return ['sha256' => $hash, 'file_size' => $size];
     }
 
-    /** 下载副本必须和上传前的压缩文件完全一致，包含续跑时已处理的部分。 */
+    /** 流式计算压缩文件的 CRC-64/XZ，返回 OSS 使用的无符号十进制字符串。 */
+    public function crc64(): string
+    {
+        if (PHP_INT_SIZE < 8) {
+            throw new \RuntimeException('CRC64 校验需要 64 位 PHP');
+        }
+        // 反射多项式 0xC96C5795D7870F42。用按位取反避免超出有符号整数范围。
+        $polynomial = ~0x3693A86A2878F0BD;
+        $table = [];
+        for ($i = 0; $i < 256; $i++) {
+            $value = $i;
+            for ($bit = 0; $bit < 8; $bit++) {
+                $value = (($value >> 1) & PHP_INT_MAX) ^ (($value & 1) ? $polynomial : 0);
+            }
+            $table[] = $value;
+        }
+
+        $stream = fopen($this->path, 'rb');
+        if ($stream === false) {
+            throw new \RuntimeException('无法打开归档文件');
+        }
+        $crc = -1;
+        try {
+            while (!feof($stream)) {
+                $chunk = fread($stream, 65536);
+                if ($chunk === false || ($chunk === '' && !feof($stream))) {
+                    throw new \RuntimeException('无法读取归档文件');
+                }
+                $length = strlen($chunk);
+                for ($i = 0; $i < $length; $i++) {
+                    $crc = $table[($crc ^ ord($chunk[$i])) & 0xff] ^ (($crc >> 8) & 0x00ffffffffffffff);
+                }
+            }
+            return sprintf('%u', ~$crc);
+        } finally {
+            fclose($stream);
+        }
+    }
+
+    /** 下载副本或本地快照必须和上传前的压缩文件完全一致，包含续跑时已处理的部分。 */
     public function verify(int $size, string $sha256): void
     {
         $actual = $this->metadata();
         if ($actual['file_size'] !== $size || $actual['sha256'] !== $sha256) {
-            throw new \RuntimeException('归档对象下载校验失败');
+            throw new \RuntimeException('归档文件大小或 SHA-256 校验失败');
         }
     }
 

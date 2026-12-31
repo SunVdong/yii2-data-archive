@@ -4,13 +4,13 @@
     "type": "yii2-extension",
     "license": "MIT",
     "require": {
-        "php": ">=7.2",
+        "php": ">=7.4",
         "ext-ctype": "*",
         "ext-hash": "*",
         "ext-json": "*",
         "ext-pdo": "*",
         "ext-zlib": "*",
-        "yiisoft/yii2": "^2.0.49.4"
+        "yiisoft/yii2": "^2.0.56"
     },
     "require-dev": {
         "ext-pdo_sqlite": "*",

@@ -4,8 +4,13 @@ namespace sunvdong\archive;
 
 use sunvdong\archive\contracts\ArchiveHandlerInterface;
 use sunvdong\archive\contracts\ArchiveStorageInterface;
+use sunvdong\archive\contracts\Crc64StorageInterface;
+use sunvdong\archive\file\ArchiveChunks;
 use sunvdong\archive\file\ArchiveFile;
 use sunvdong\archive\models\DataArchive;
+use sunvdong\archive\storage\OssAbortFailedException;
+use sunvdong\archive\storage\OssStorage;
+use sunvdong\archive\storage\OssUploadTooLargeException;
 use Yii;
 use yii\base\Component;
 use yii\db\Expression;
@@ -23,6 +28,9 @@ class ArchiveTask extends Component
 
     /** @var int 单批读取或删除的最大行数，限制内存占用和事务大小。 */
     const MAX_BATCH_SIZE = 3000;
+
+    const VERIFY_DOWNLOAD = 'download';
+    const VERIFY_CRC64 = 'crc64';
 
     /** @var string 稳定的任务标识，用于区分归档记录、日期锁和归档对象路径。 */
     public $code;
@@ -42,7 +50,10 @@ class ArchiveTask extends Component
     /** @var ArchiveHandlerInterface 提供行筛选条件，并在归档前和每批删除前执行业务处理。 */
     public $handler;
 
-    /** @var ArchiveStorageInterface 上传整日归档，首次清理及续跑前均通过该组件下载并校验文件。 */
+    /** @var string 默认下载校验。新 CRC64 归档可通过元数据和分块摘要续跑。 */
+    public $verifyMode = self::VERIFY_DOWNLOAD;
+
+    /** @var ArchiveStorageInterface 上传整日归档并在清理前校验。 */
     public $storage;
 
     /** @var ArchiveSource|null 运行时按当前任务配置创建，供预览、归档和清理共用同一套查询规则。 */
@@ -59,9 +70,11 @@ class ArchiveTask extends Component
         $db->enableLogging = false;
         $db->enableProfiling = false;
         try {
-            // 进度与源记录必须来自同一主库，避免读到延迟副本后重复归档或错误续跑。
-            return $db->useMaster(function () use ($date, $execute, $limit, $batchSize, $onResult) {
-                return $this->runWithoutSensitiveLogging($date, $execute, $limit, $batchSize, $onResult);
+            // 同一轮中相同 SQL 必须重新读取主库，尤其不能缓存锁定查询和已提交进度。
+            return $db->useMaster(function ($db) use ($date, $execute, $limit, $batchSize, $onResult) {
+                return $db->noCache(function () use ($date, $execute, $limit, $batchSize, $onResult) {
+                    return $this->runWithoutSensitiveLogging($date, $execute, $limit, $batchSize, $onResult);
+                });
             });
         } catch (\Throwable $exception) {
             throw new \RuntimeException('归档任务执行失败');
@@ -76,6 +89,11 @@ class ArchiveTask extends Component
         if (!is_bool($execute) || !$this->handler instanceof ArchiveHandlerInterface || $this->keepDays < 1
             || !ctype_digit((string)$limit) || !ctype_digit((string)$batchSize) || $limit < 1 || $batchSize < 1) {
             throw new \InvalidArgumentException('无效的归档参数');
+        }
+        if (!in_array($this->verifyMode, [self::VERIFY_DOWNLOAD, self::VERIFY_CRC64], true)
+            || ($this->verifyMode === self::VERIFY_CRC64
+                && (!$this->storage instanceof Crc64StorageInterface || PHP_INT_SIZE < 8))) {
+            throw new \InvalidArgumentException('归档校验模式无效或不受支持');
         }
         $limit = min(self::MAX_DELETE, (int)$limit);
         $batchSize = min(self::MAX_BATCH_SIZE, (int)$batchSize);
@@ -94,6 +112,18 @@ class ArchiveTask extends Component
         if ($execute) {
             if (!in_array(Yii::$app->db->driverName, ['mysql', 'sqlite'], true)) {
                 throw new \RuntimeException('不支持当前数据库的归档锁定方式');
+            }
+            if (Yii::$app->db->driverName === 'mysql') {
+                // 数据到达 PHP 前就可能已被 MySQL 替换为问号，回读和摘要无法发现这种损失。
+                $charsets = Yii::$app->db->createCommand(
+                    'SELECT @@session.character_set_client, @@session.character_set_connection, @@session.character_set_results'
+                )->queryOne(\PDO::FETCH_NUM);
+                if ($charsets !== ['utf8mb4', 'utf8mb4', 'utf8mb4']) {
+                    if ($onResult) {
+                        $onResult(['date' => $date, 'status' => 'error', 'count' => 0, 'error' => 'mysql_utf8mb4_required']);
+                    }
+                    throw new \RuntimeException('归档连接必须使用 utf8mb4');
+                }
             }
             $this->storage->checkConfig();
         }
@@ -120,12 +150,13 @@ class ArchiveTask extends Component
                 $result = $this->processDate($target, $limit, $batchSize, $committed, $stage);
             } catch (\Throwable $exception) {
                 $result = ['date' => $target, 'status' => 'error', 'count' => $committed, 'error' => $stage];
-                if ($date === '' && $stage !== 'lock') {
-                    try {
-                        $this->deferFailedArchive($target, $stage);
-                    } catch (\Throwable $retryException) {
-                        $result['error'] = 'retry_schedule';
-                    }
+            }
+            if ($date === '' && $result['status'] === 'error'
+                && !in_array($result['error'], ['lock', 'cold_storage_requires_crc64', 'chunk_migration_required'], true)) {
+                try {
+                    $this->deferFailedArchive($target, $result['error']);
+                } catch (\Throwable $retryException) {
+                    $result['error'] = 'retry_schedule';
                 }
             }
             $results[] = $result;
@@ -203,30 +234,58 @@ class ArchiveTask extends Component
             if (!$archive && !$this->source->day($date)->exists()) {
                 return ['date' => $date, 'status' => 'empty', 'count' => 0];
             }
+            // failed 仅允许重试尚未登记快照的占位记录，不能覆盖已验证的整日对象。
+            if ($archive && $archive['status'] === DataArchive::STATUS_FAILED
+                && ((int)$archive['deleted_count'] !== 0 || (int)$archive['record_count'] !== 0
+                    || (int)$archive['max_id'] !== 0 || (int)$archive['file_size'] !== 0
+                    || $archive['object_key'] !== '' || $archive['sha256'] !== ''
+                    || isset($archive['crc64']) || isset($archive['chunk_size']) || isset($archive['chunk_hashes']))) {
+                return ['date' => $date, 'status' => 'error', 'count' => 0, 'error' => 'invalid_archive_state'];
+            }
             $needsSnapshot = !$archive || $archive['status'] === DataArchive::STATUS_FAILED;
+            // 只限制新快照。续跑使用原对象，可能已解冻或与当前上传类型不同。
+            if ($needsSnapshot && $this->verifyMode === self::VERIFY_DOWNLOAD
+                && $this->storage instanceof OssStorage && $this->storage->requiresCrc64ForUpload()) {
+                return ['date' => $date, 'status' => 'error', 'count' => 0, 'error' => 'cold_storage_requires_crc64'];
+            }
+            if ($needsSnapshot && $this->verifyMode === self::VERIFY_CRC64) {
+                $columns = DataArchive::getTableSchema()->columns;
+                if (!isset($columns['crc64'], $columns['chunk_size'], $columns['chunk_hashes'])) {
+                    return ['date' => $date, 'status' => 'error', 'count' => 0, 'error' => 'chunk_migration_required'];
+                }
+            }
             $stage = $needsSnapshot ? 'snapshot_or_upload' : 'verify_object';
-            $download = new ArchiveFile();
+            $reference = null;
             try {
                 if ($needsSnapshot) {
-                    $archive = $this->archive($date, $batchSize, $download);
+                    $reference = new ArchiveFile();
+                    $archive = $this->archive($date, $batchSize, $reference);
                 } else {
-                    $this->downloadVerified($archive, $download);
+                    $reference = $this->resumeObject($archive);
                 }
                 $stage = 'validate_source';
+                $latestId = $this->source->latestId();
                 $this->verifyRemaining($date, $archive);
-                $this->validateArchiveRows($date, $archive, $download, $batchSize);
-
                 $skip = (int)$archive['deleted_count'];
-                $take = min($limit, (int)$archive['record_count'] - $skip);
-                foreach ($download->batches($batchSize, $skip, $take) as $expected) {
+                foreach ($this->verifiedBatches($date, $archive, $reference, $batchSize, $limit) as [$expected, $progress]) {
                     $stage = 'delete_batch';
-                    $archive = $this->deleteBatch($date, $archive, $expected);
+                    $lastBatch = $committed + count($expected) === $limit;
+                    $archive = $this->deleteBatch($date, $archive, $expected, $progress, $latestId, $lastBatch);
                     $committed = $archive['deleted_count'] - $skip;
+                    $stage = 'validate_source';
                 }
                 return ['date' => $date, 'status' => $archive['status'], 'count' => $committed];
             } finally {
-                $download->remove();
+                if ($reference !== null) {
+                    $reference->remove();
+                }
             }
+        } catch (OssAbortFailedException $exception) {
+            $stage = 'oss_multipart_abort_failed';
+            throw $exception;
+        } catch (OssUploadTooLargeException $exception) {
+            $stage = 'oss_upload_too_large';
+            throw $exception;
         } catch (\Throwable $exception) {
             throw new \RuntimeException('日期归档处理失败');
         } finally {
@@ -236,13 +295,15 @@ class ArchiveTask extends Component
 
     /**
      * 分两次事务完成归档，避免等待存储读写时持有数据库锁。先在一致性快照中生成汇总和文件，
-     * 上传并下载校验后再锁定整日数据、复核指纹，防止把上传期间发生变化的日期标记为已验证。
+     * 上传并校验后再锁定整日数据、复核指纹，防止把上传期间发生变化的日期标记为已验证。
      * 指纹覆盖整日源表，因为业务汇总可能还依赖 handler 排除的行。
      */
-    private function archive(string $date, int $batchSize, ArchiveFile $download): array
+    private function archive(string $date, int $batchSize, ArchiveFile $reference): array
     {
         $db = Yii::$app->db;
-        $file = new ArchiveFile();
+        // CRC64 模式保留本地快照供逐行核对，下载模式另建快照，避免向原文件写入下载内容。
+        $useLocalSnapshot = $this->verifyMode === self::VERIFY_CRC64;
+        $file = $useLocalSnapshot ? $reference : new ArchiveFile();
         try {
             $snapshot = $db->beginTransaction($db->driverName === 'mysql' ? 'REPEATABLE READ' : null);
             try {
@@ -276,7 +337,18 @@ class ArchiveTask extends Component
                 'record_count' => $count, 'max_id' => $maxId, 'deleted_count' => 0,
                 'last_error' => '', 'updated_at' => time(),
             ];
-            $this->downloadVerified($archive, $download);
+            if ($archive['bucket'] !== $this->storage->getBucket()) {
+                throw new \RuntimeException('归档存储位置不一致');
+            }
+            if ($useLocalSnapshot) {
+                $archive['crc64'] = $file->crc64();
+                $this->storage->verifyCrc64($archive['object_key'], $metadata['file_size'], $archive['crc64']);
+                $file->verify($metadata['file_size'], $metadata['sha256']);
+                $archive['chunk_size'] = ArchiveChunks::ROWS;
+                $archive['chunk_hashes'] = ArchiveChunks::fromFile($file, $count);
+            } else {
+                $this->downloadVerified($archive, $reference);
+            }
             $transaction = $db->beginTransaction($db->driverName === 'mysql' ? 'REPEATABLE READ' : null);
             try {
                 if ($db->driverName === 'mysql') {
@@ -286,7 +358,8 @@ class ArchiveTask extends Component
                     throw new \RuntimeException('归档期间源数据发生变化');
                 }
                 $failed = DataArchive::updateAll($archive,
-                    $this->key($date) + ['status' => DataArchive::STATUS_FAILED]);
+                    $this->key($date) + ['status' => DataArchive::STATUS_FAILED, 'deleted_count' => 0,
+                        'record_count' => 0, 'max_id' => 0, 'file_size' => 0, 'object_key' => '', 'sha256' => '']);
                 if (!$failed) {
                     $db->createCommand()->insert(DataArchive::tableName(), $archive + ['created_at' => time()])->execute();
                 }
@@ -297,7 +370,9 @@ class ArchiveTask extends Component
             }
             return $archive;
         } finally {
-            $file->remove();
+            if ($file !== $reference) {
+                $file->remove();
+            }
         }
     }
 
@@ -312,14 +387,79 @@ class ArchiveTask extends Component
         }
     }
 
-    /** 首次归档和续跑均从存储下载副本，使用上传前记录的大小和摘要校验。 */
-    private function downloadVerified(array $archive, ArchiveFile $download): void
+    /** 老记录没有可信的分块摘要，只能回读原件。禁止用残缺的源记录补建摘要。 */
+    private function resumeObject(array $archive): ?ArchiveFile
     {
         if ($archive['bucket'] !== $this->storage->getBucket()) {
             throw new \RuntimeException('归档存储位置不一致');
         }
-        $this->storage->download($archive['object_key'], $download->path());
-        $download->verify((int)$archive['file_size'], $archive['sha256']);
+        if (isset($archive['crc64']) || isset($archive['chunk_size']) || isset($archive['chunk_hashes'])) {
+            $suffix = $archive['sha256'] . '.jsonl.gz';
+            if (!isset($archive['crc64'], $archive['chunk_size'])
+                || !preg_match('/^[0-9a-f]{64}$/D', $archive['sha256'])
+                || substr($archive['object_key'], -strlen($suffix)) !== $suffix
+                || !preg_match('/^(0|[1-9][0-9]{0,19})$/D', $archive['crc64'])) {
+                throw new \RuntimeException('归档校验信息无效');
+            }
+            if ($this->verifyMode === self::VERIFY_CRC64) {
+                $this->storage->verifyCrc64($archive['object_key'], (int)$archive['file_size'], $archive['crc64']);
+                return null;
+            }
+        }
+        $file = new ArchiveFile();
+        try {
+            $this->downloadVerified($archive, $file);
+            return $file;
+        } catch (\Throwable $exception) {
+            $file->remove();
+            throw $exception;
+        }
+    }
+
+    private function downloadVerified(array $archive, ArchiveFile $file): void
+    {
+        $this->storage->download($archive['object_key'], $file->path());
+        $file->verify((int)$archive['file_size'], $archive['sha256']);
+    }
+
+    /** 先核对所有剩余记录，再返回本轮可删除的批次。无下载副本时第二次读取仍须验证每块。 */
+    private function verifiedBatches(string $date, array $archive, ?ArchiveFile $file, int $batchSize, int $limit): \Generator
+    {
+        $skip = (int)$archive['deleted_count'];
+        $take = min($limit, (int)$archive['record_count'] - $skip);
+        if ($file !== null) {
+            $this->validateArchiveRows($date, $archive, $file, $batchSize);
+            if (!isset($archive['crc64'])) {
+                foreach ($file->batches($batchSize, $skip, $take) as $expected) {
+                    yield [$expected, []];
+                }
+                return;
+            }
+        }
+        if ($take === 0) {
+            return;
+        }
+        $chunks = new ArchiveChunks($archive);
+        $lines = function () use ($date, $archive, $batchSize, $file, $skip) {
+            return $file === null ? $this->remainingLines($date, $archive, $batchSize) : $this->fileLines($file, $skip);
+        };
+        // 切换为 download 后仍需预检所有持久化摘要，不能只校验本轮待删块。
+        $chunks->verify($lines());
+        yield from $chunks->batches($lines(), $batchSize, $take);
+    }
+
+    private function remainingLines(string $date, array $archive, int $batchSize): \Generator
+    {
+        foreach ($this->snapshotRows($date, $batchSize, (int)$archive['max_id']) as $row) {
+            yield ArchiveFile::encodeRow($row);
+        }
+    }
+
+    private function fileLines(ArchiveFile $file, int $skip): \Generator
+    {
+        foreach ($file->batches(ArchiveChunks::ROWS, $skip) as $lines) {
+            yield from $lines;
+        }
     }
 
     private function sourceFingerprint(string $date, int $batchSize): string
@@ -396,17 +536,13 @@ class ArchiveTask extends Component
     }
 
     // 整日核对与批次删除之间仍可能有并发写入，因此在删除事务内锁定并再次核对本批记录。
-    private function deleteBatch(string $date, array $archive, array $expected): array
+    private function deleteBatch(string $date, array $archive, array $expected, array $progress, int $latestId, bool $lastBatch): array
     {
         $db = Yii::$app->db;
         $transaction = $db->beginTransaction($db->driverName === 'mysql' ? 'REPEATABLE READ' : null);
         try {
-            if ($db->driverName === 'mysql') {
-                $extra = $this->source->lockedRows($this->source->day($date)->select('id')
-                    ->andWhere(['>', 'id', $archive['max_id']])->limit(1));
-                if ($extra !== []) {
-                    throw new \RuntimeException('归档边界外存在新记录');
-                }
+            if ($this->source->hasNewRows($date, $latestId)) {
+                throw new \RuntimeException('归档边界外存在新记录');
             }
             $query = $this->source->page($date, [], count($expected))->andWhere(['<=', 'id', $archive['max_id']]);
             $rows = $this->source->lockedRows($query);
@@ -418,13 +554,26 @@ class ArchiveTask extends Component
                 throw new \RuntimeException('删除数量与选中数量不符');
             }
             $total = (int)$archive['deleted_count'] + $removed;
-            $progress = [
+            // 完成前必须用当前读锁住当日剩余范围，捕获预检后的并发插入及延迟提交。
+            if ($lastBatch || $total === (int)$archive['record_count']) {
+                $remaining = $this->source->day($date)->select('id')->limit(1);
+                if ($total !== (int)$archive['record_count']) {
+                    $remaining->andWhere(['>', 'id', $archive['max_id']]);
+                }
+                if ($this->source->lockedRows($remaining) !== []) {
+                    throw new \RuntimeException('归档结束前仍有未核对记录');
+                }
+            }
+            $progress += [
                 'deleted_count' => $total,
                 'status' => $total === (int)$archive['record_count']
                     ? DataArchive::STATUS_COMPLETE : DataArchive::STATUS_PARTIAL,
                 'updated_at' => time(),
                 'last_error' => '',
             ];
+            if ($progress['status'] === DataArchive::STATUS_COMPLETE && isset($archive['crc64'])) {
+                $progress['chunk_hashes'] = null;
+            }
             $updated = DataArchive::updateAll($progress,
                 $this->key($date) + ['deleted_count' => $archive['deleted_count'], 'status' => $archive['status']]);
             if ($updated !== 1) {

@@ -122,6 +122,23 @@ class ArchiveSource
         return $this->lockedRows($query);
     }
 
+    /** 整日预检之前记录全表主键上界，避免在每批事务里重复扫描全部历史记录。 */
+    public function latestId(): int
+    {
+        return (int)(new Query())->from($this->table)->max('id');
+    }
+
+    /** 只读检查本轮开始后新增的行。不能锁住主键末尾，否则会阻塞正常写入。 */
+    public function hasNewRows(string $date, int $afterId): bool
+    {
+        $query = $this->day($date)->select('id')->andWhere(['>', 'id', $afterId])->limit(1);
+        if (Yii::$app->db->driverName === 'mysql') {
+            $table = Yii::$app->db->quoteTableName($this->table);
+            $query->from(["{$table} FORCE INDEX (PRIMARY)"]);
+        }
+        return $query->scalar() !== false;
+    }
+
     public function lockedRows(Query $query): array
     {
         $db = Yii::$app->db;

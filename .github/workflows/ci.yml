@@ -41,7 +41,11 @@ jobs:
           tools: composer:v2
           coverage: none
       - run: composer validate --strict
-      - run: composer install --no-interaction --no-progress --prefer-dist --no-scripts
+      - name: Test minimum Yii and OSS SDK versions
+        if: matrix.php == '7.4'
+        run: composer update --with yiisoft/yii2:2.0.56 --with aliyuncs/oss-sdk-php:2.4.1 --no-interaction --no-progress --prefer-dist --no-scripts
+      - if: matrix.php != '7.4'
+        run: composer install --no-interaction --no-progress --prefer-dist --no-scripts
       - run: composer audit --locked
       - run: find src migrations tests -name '*.php' -print0 | xargs -0 -n1 php -l
       - run: composer test

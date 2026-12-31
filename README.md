@@ -4,11 +4,12 @@
 
 Archive append-only MySQL logs one calendar day at a time. Each archive is a gzip-compressed JSON Lines file with one source row per line.
 
-Before deleting any rows, the task reads the archive back and verifies its size, SHA-256 checksum, and contents against the source table. Each batch of deletions and its progress update commit in the same transaction, so an interrupted run can resume safely. **Commands preview by default.**
+By default, the task downloads the archive and checks its size and SHA-256 checksum. OSS users can opt into CRC64 verification and resume without downloading the object. Both modes compare each row with the source table before deletion. Each batch of deletions and its progress update commit in the same transaction, so an interrupted run can resume safely. **Commands preview by default.**
 
 ## Requirements
 
-- Use PHP 7.2 or later, Yii 2.0.49.4 or later in the 2.x series, and MySQL InnoDB with PDO MySQL. Reserve SQLite for isolated, single-process tests.
+- Use PHP 7.4 or later, Yii 2.0.56 or later in the 2.x series, and MySQL InnoDB with PDO MySQL. Reserve SQLite for isolated, single-process tests.
+- Set `'charset' => 'utf8mb4'` on the Yii `db` connection. Execution checks the primary session's `character_set_client`, `character_set_connection`, and `character_set_results`. If any differs from `utf8mb4`, the task reports `mysql_utf8mb4_required` to prevent loss of four-byte characters. Previews skip this check.
 - The source table needs a single auto-increment primary key named `id`. Use a `DATE` column or an `INT` or `BIGINT` column containing Unix timestamps in seconds. Index the time column alone or use a composite index that starts with the time column followed by `id`.
 - The task reads every column explicitly, including invisible MySQL columns. Column names must start with a letter or underscore and contain only letters, digits, and underscores. Grant read access to all columns and keep the schema stable throughout the run and any retries.
 - Archive only days that no longer receive updates or backfills. All values must round-trip through UTF-8 JSON. Review foreign keys, cascading deletes, triggers, deduplication, and reporting dependencies. Disable competing cleanup jobs for the same table.
@@ -16,16 +17,16 @@ Before deleting any rows, the task reads the archive back and verifies its size,
 
 ## Installation
 
-Install the package from Packagist with Composer. Keep the repository your application uses for Yii2 frontend assets, such as Asset Packagist, in the application's `composer.json`. Enable the `yiisoft/yii2-composer` plugin so Yii can register the extension aliases.
+Before upgrading from v0.1.2, check the PHP and Yii requirements and read the [upgrade notes](CHANGELOG.md). Run these commands from the application root. Keep the repository for Yii2 frontend assets, such as Asset Packagist, and enable the `yiisoft/yii2-composer` plugin to register extension aliases.
 
 ```sh
-composer require "sunvdong/yii2-data-archive:^0.1.2"
+composer require "sunvdong/yii2-data-archive:^0.2.0"
 
 # Only required for Alibaba Cloud OSS
 composer require "aliyuncs/oss-sdk-php:^2.4.1"
 ```
 
-Commit `composer.json` and `composer.lock` with your application. Run `composer install` during deployment.
+Commit `composer.json` and `composer.lock` with your application and run `composer install` during deployment.
 
 ## Configure the console application
 
@@ -62,7 +63,7 @@ return [
 ];
 ```
 
-Review the pending migrations before running `php yii migrate` in the target environment. This package creates one table, `{{%data_archive}}`. If the application already has a migration that extends the package migration, omit the `migrationNamespaces` entry to avoid creating the table twice.
+Review pending migrations before running `php yii migrate`. New installations run the table creation migration followed by the [chunk digest migration](migrations/m261230_000001_add_archive_chunk_hashes.php). Existing installations with `{{%data_archive}}` only need the latter. If the application wraps package migrations in local subclasses, add a subclass for the new migration and omit `migrationNamespaces` to avoid creating the table twice. Pause jobs during upgrades and refresh the schema cache before restarting. A new CRC64 archive reports `chunk_migration_required` if the migration is missing.
 
 ## Private Alibaba Cloud OSS storage
 
@@ -73,6 +74,9 @@ Replace the `archiveStorage` component above with the following configuration. S
     'class' => \sunvdong\archive\storage\OssStorage::class,
     'bucket' => getenv('DATA_ARCHIVE_BUCKET') ?: '',
     'prefix' => getenv('DATA_ARCHIVE_PREFIX') ?: '',
+    'storageClass' => '', // Use the bucket default
+    'multipartThreshold' => 100 * 1024 * 1024, // Optional, switch above 100 MiB compressed
+    'partSize' => 16 * 1024 * 1024, // Optional, defaults to 16 MiB
     'client' => $ossClient,
 ],
 ```
@@ -85,13 +89,58 @@ Each monthly directory contains one file per archived day. The filename includes
 <prefix>/<task>/YYYY-MM/YYYY-MM-DD-<sha256>.jsonl.gz
 ```
 
-The client needs permission to check whether an object exists, upload it with a private ACL, read the ACL, and download the object. Verify the bucket policy and effective permissions before running the task. **Choose a storage class that supports immediate reads.** The task downloads each object as soon as it uploads it.
+The client needs permission to check whether an object exists, upload it with a private ACL, read the ACL, and download the object. Verify the bucket policy and effective permissions before running the task.
 
 Use OSS lifecycle rules to expire files, for example after 180 days under a given prefix. Allow enough time for retries and recovery before an object expires.
 
+### Automatic multipart uploads
+
+By default, the driver uses [PutObject](https://help.aliyun.com/en/oss/developer-reference/putobject) for compressed files up to 100 MiB and [multipart upload](https://help.aliyun.com/en/oss/user-guide/multipart-upload) for larger files. Each day still produces one object. The task verifies it using the selected `verifyMode` before deleting any rows. Upload parts are independent of `batchSize`, `maxDelete` and SHA-256 digest chunks.
+
+- Both settings take integer byte counts. Set `multipartThreshold` from 1 byte to 5 GiB and `partSize` from 100 KiB to 5 GiB. Use 64-bit PHP for large files. The driver sends sequential file ranges and increases the part size as needed to stay within 10,000 parts. It reports `oss_upload_too_large` if the object still exceeds that limit.
+- The driver sets the storage class at initiation and requests a private ACL at [completion](https://help.aliyun.com/en/oss/developer-reference/completemultipartupload). Both requests ask OSS to prevent overwrites. Buckets with enabled or suspended versioning ignore this header, so restrict write access to the archive prefix.
+- Grant [`oss:AbortMultipartUpload`](https://help.aliyun.com/en/oss/developer-reference/abortmultipartupload) on the archive prefix. The driver retries the current part up to twice on transient failures. The OSS SDK can retry each call internally. For example, SDK 2.7.3 can issue up to five requests per call on repeated HTTP 500 responses with its default settings. If a part or merge fails, the driver attempts to abort that upload and reports `oss_multipart_abort_failed` if cleanup fails. Configure a lifecycle rule to expire unfinished uploads after the longest expected upload time.
+- Upload IDs are not persisted across processes. A rerun rechecks an existing object or restarts an unfinished upload from the first part. Database cleanup resumes from the last committed batch for verified snapshots.
+
+### Set the storage class for new objects
+
+Set `storageClass` on `archiveStorage`, for example `'storageClass' => 'IA'`. Omit it or pass an empty string to leave the `x-oss-storage-class` header unset. The driver accepts the case-sensitive values below and rejects other values before execution. Availability depends on the bucket region and OSS restrictions. See [PutObject](https://help.aliyun.com/en/oss/developer-reference/putobject).
+
+| `storageClass` | Storage class | When a body download is required |
+| --- | --- | --- |
+| `Standard` | Standard | Immediate reads |
+| `IA` | Infrequent Access | Immediate reads, retrieval fees may apply |
+| `Archive` | Archive | Enable [archive direct reading](https://help.aliyun.com/en/oss/user-guide/archive-direct-reading/) or restore first |
+| `ColdArchive` | Cold Archive | Restore first |
+| `DeepColdArchive` | Deep Cold Archive | Restore first |
+
+If you explicitly select `ColdArchive` or `DeepColdArchive`, set `'verifyMode' => 'crc64'` on the task. With the default or explicit `download` mode, execution reports `cold_storage_requires_crc64` before creating a snapshot, uploading, or deleting rows. Previews still report row counts. Other classes allow both modes. The driver does not infer the bucket's default class when the setting is empty.
+
+This setting affects new uploads only. Retries reuse an existing object with the same key. Changing the setting leaves existing objects and the task's verification mode unchanged.
+
+### Choose a verification mode
+
+Set `'verifyMode' => 'crc64'` on an individual task in `dataArchive.tasks`. Omit it to keep the default `download` behavior.
+
+| Mode | Initial verification | File used for row comparisons |
+| --- | --- | --- |
+| `download` | Download the object and check its compressed size and SHA-256. Requires immediate reads. | Downloaded copy |
+| `crc64` | Compare the size and server-computed CRC-64/XZ from [HeadObject](https://help.aliyun.com/en/oss/developer-reference/headobject) with the compressed snapshot. No object body is downloaded. | Local snapshot after rechecking SHA-256 |
+
+`crc64` requires 64-bit PHP and a compatible storage driver. OSS checks the environment prefix, private ACL, `Content-Length`, and `x-oss-hash-crc64ecma`, including when a retry finds an existing object. Missing or mismatched metadata stops deletion for that day. CRC64 checks transfer integrity but cannot confirm that the object can be downloaded. Both modes retain SHA-256, the full-day source check, and row comparisons within each deletion transaction.
+
+### Resume CRC64 archives without a download
+
+New CRC64 archives store the file's `crc64`, the row count per chunk (`chunk_size`, 1,000), and binary `chunk_hashes` in `data_archive`. Each 32-byte SHA-256 digest covers the ordered JSON Lines in a chunk, including their newlines. The archive remains a single compressed object per day.
+
+- On resume, the task checks the original object's private ACL, size, and CRC64, then verifies every remaining chunk against the source. A mismatch anywhere blocks deletion even if the current limit is small. No persistent local snapshot or object restore is needed.
+- Switching a checkpoint with chunk digests to `download` checks the original file's SHA-256 and all remaining chunk digests before the first deletion of the run.
+- Each deletion batch stays within a chunk. If `batchSize` or `maxDelete` splits a chunk, the task hashes the remaining suffix of the verified chunk and commits it with the deletion and progress update. Both limits can change between runs. Completion clears `chunk_hashes` and retains the file's SHA-256 and CRC64.
+- The `download` mode and legacy archives without chunk metadata still require downloading the original file and checking SHA-256. Switching a legacy task to `crc64` does not rebuild digests from remaining rows. Retrieval charges may apply. Restore frozen objects manually when a download is needed. Avoid rolling back migrations or mixing package versions during cleanup.
+
 ## Run a task
 
-A preview reports the candidate date and row count. It does not upload files, delete rows, or test storage permissions.
+Omit the execution option or pass `--execute=0` to preview candidate dates and row counts. Previews skip uploads, deletions, and storage permission checks. Pass `--execute=1` to run cleanup. A bare `--execute`, an empty value, or `true` produces a usage error.
 
 ```sh
 # Preview the first eligible day for each enabled task
@@ -114,6 +163,7 @@ Schedule the command in the host application. Running with `--execute=1` and no 
 | `keepDays` | Defaults to 30. Retain today and the preceding 30 full calendar days in the console application's time zone. |
 | `batchSize` | Rows per read or delete batch. Defaults to 3,000, which is also the maximum. |
 | `maxDelete` | Deletion limit per task per run. Defaults to 1,000,000 rows, which is also the maximum. The first upload still covers the entire day. |
+| `verifyMode` | Defaults to `download`. Choose `crc64` for a compatible driver. Local storage supports only `download`. |
 | `enabled` | Defaults to off. Set the boolean value `true` to enable the task. |
 | `handler` | Optional handler class. If omitted, the task uses the table's required handler or, for unprotected tables, `DefaultArchiveHandler`. |
 
@@ -131,7 +181,7 @@ For tables that require business logic, map the table name to the handler class 
 
 Other commands that need the full day's rows can coordinate through `dataArchiveMutex` using `DataArchive::lockName($code, $date)` and check the archive status.
 
-For a custom storage driver, implement [ArchiveStorageInterface](src/contracts/ArchiveStorageInterface.php). The driver manages access, prevents overwrites, and handles reads and writes. The task verifies the downloaded copy.
+For a custom storage driver, implement [ArchiveStorageInterface](src/contracts/ArchiveStorageInterface.php). To support CRC64, implement its subinterface [Crc64StorageInterface](src/contracts/Crc64StorageInterface.php). Check the checksum independently computed by the storage service and throw an exception on failure.
 
 ## Resume and recover
 
@@ -139,10 +189,12 @@ Look up the progress record by `archive_code` and `archive_date`.
 
 | Status | Next step |
 | --- | --- |
-| `failed` | Retry the task. It can generate a new archive. |
+| `failed` | Retry only an empty placeholder with no snapshot or deletion progress. For `invalid_archive_state`, preserve the record and inspect the original file and progress. |
 | `verified` | Resume deletion using the verified file. |
 | `partial` | Resume from the last committed batch using the same file. |
 | `complete` | Cleanup is finished for that day. |
+
+The task bypasses the query cache on the primary connection. Each batch checks newly allocated IDs and locks the rows selected for deletion. A final locking read checks for matching rows left that day before marking it complete. Concurrent backfills can roll back the current batch. Earlier commits remain in place.
 
 If verification fails, pause the task. Check the original archive, storage configuration, and remaining source rows. Correct the problem and rerun the same command. Once deletion has started, preserve the progress records, migration, and original archive. Rebuilding from the remaining rows would lose data. The package does not automatically restore rows to the source table.
 

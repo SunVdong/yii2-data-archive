@@ -20,6 +20,9 @@ use yii\db\ActiveRecord;
  * @property int $record_count 归档文件包含的原始记录总数
  * @property int $max_id 归档记录的最大主键，用于检测归档后新增的记录
  * @property string $sha256 压缩文件的 SHA-256 摘要
+ * @property string|null $crc64 压缩文件的无符号十进制 CRC-64/XZ
+ * @property int|null $chunk_size 生成快照时的每块行数
+ * @property string|null $chunk_hashes 按块号排列的二进制 SHA-256，清理完成后释放
  * @property int $file_size 压缩文件大小，单位为字节
  * @property int $deleted_count 已提交删除的累计行数
  * @property int $retry_count 自动调度记录的累计失败次数
@@ -54,7 +57,7 @@ class DataArchive extends ActiveRecord
 
     public function rules()
     {
-        return [
+        $rules = [
             [['archive_code', 'table_name', 'archive_date', 'status', 'bucket', 'record_count', 'max_id', 'file_size', 'updated_at'], 'required'],
             ['archive_date', 'date', 'format' => 'php:Y-m-d'],
             ['status', 'in', 'range' => [self::STATUS_FAILED, self::STATUS_VERIFIED, self::STATUS_PARTIAL, self::STATUS_COMPLETE]],
@@ -67,5 +70,12 @@ class DataArchive extends ActiveRecord
             ['object_key', 'string', 'max' => 512],
             ['sha256', 'string', 'max' => 64],
         ];
+        if ($this->hasAttribute('crc64')) {
+            $rules[] = ['crc64', 'match', 'pattern' => '/^(0|[1-9][0-9]{0,19})$/D'];
+        }
+        if ($this->hasAttribute('chunk_size')) {
+            $rules[] = ['chunk_size', 'integer', 'min' => 1];
+        }
+        return $rules;
     }
 }
